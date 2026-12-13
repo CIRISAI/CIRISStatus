@@ -92,6 +92,9 @@ struct AppState {
     purge_debt: Arc<RwLock<usize>>,
     /// Live-push fan-out for roster + health deltas (the "extra website sockets").
     live_tx: broadcast::Sender<LiveDelta>,
+    /// Closed days of `/api/v1/status/history`, computed once each
+    /// (`history::HistoryCache`): recomputing 30 days per request cost ~10 s.
+    history_cache: Arc<history::HistoryCache>,
 }
 
 impl AppState {
@@ -258,7 +261,19 @@ async fn history(State(st): State<AppState>, Query(q): Query<HistoryParams>) -> 
             .into_response();
         }
     };
-    match history::query_history(&db, days, region.as_deref(), &st.cfg().capabilities) {
+    // Off the async workers: a cold fill scans the whole window under the
+    // store's lock, and a worker parked on that cannot serve anything else.
+    let (cache, specs, reg) = (
+        st.history_cache.clone(),
+        st.cfg().capabilities,
+        region.clone(),
+    );
+    let result = tokio::task::spawn_blocking(move || {
+        history::query_history_cached(&db, &cache, days, reg.as_deref(), &specs)
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("history query task: {e}")));
+    match result {
         Ok(hist) => Json(HistoryResponse {
             days,
             region,
@@ -438,6 +453,7 @@ impl StatusAdapter {
             emitted: Arc::new(RwLock::new(std::collections::BTreeMap::new())),
             purge_debt: Arc::new(RwLock::new(0)),
             live_tx,
+            history_cache: Arc::new(history::HistoryCache::default()),
         };
         Ok(StatusAdapter { state })
     }
@@ -780,6 +796,26 @@ impl Adapter for StatusAdapter {
             "StatusAdapter starting — initial config:* resolved, roster build from own corpus"
         );
         self.refresh_roster(ctx).await;
+        // Warm the history cache for what the status page asks for (30 days,
+        // every region), so the first visitor after a restart does not pay the
+        // cold fill. In the background: boot does not wait on it.
+        if let Some(db) = self.state.db.read().expect("db lock").clone() {
+            let (cache, specs) = (
+                self.state.history_cache.clone(),
+                self.state.cfg().capabilities,
+            );
+            tokio::task::spawn_blocking(move || {
+                let t0 = std::time::Instant::now();
+                match history::query_history_cached(&db, &cache, 30, None, &specs) {
+                    Ok(days) => tracing::info!(
+                        days = days.len(),
+                        elapsed_ms = t0.elapsed().as_millis() as u64,
+                        "history cache warmed"
+                    ),
+                    Err(e) => tracing::warn!(error = %e, "history cache warm failed"),
+                }
+            });
+        }
         Ok(())
     }
 

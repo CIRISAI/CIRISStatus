@@ -291,15 +291,28 @@ pub fn record_events(db: &Db, events: &[StatusEvent]) -> Result<usize> {
 /// measure the overlap instead of bounding it. A consumer working from daily
 /// rollups can only say "capability uptime is at least the best member's";
 /// this says what it was (FSD §2.4).
+#[cfg(test)]
 pub fn query_capability_sli(
     db: &Db,
     days: i64,
     spec: &crate::capability::CapabilitySpec,
 ) -> Result<BTreeMap<String, f64>> {
+    let conn = db.lock().map_err(|_| anyhow::anyhow!("db poisoned"))?;
+    sli_rows(&conn, window_start(days), None, spec)
+}
+
+/// The capability SLI per day over `[from, to)` (`to = None`: up to now).
+/// Each day is independent of every other (`GROUP BY ts` within the day), so a
+/// closed day's value never changes and [`HistoryCache`] can keep it.
+fn sli_rows(
+    conn: &Connection,
+    from: chrono::NaiveDate,
+    to: Option<chrono::NaiveDate>,
+    spec: &crate::capability::CapabilitySpec,
+) -> Result<BTreeMap<String, f64>> {
     if spec.members.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let conn = db.lock().map_err(|_| anyhow::anyhow!("db poisoned"))?;
     let placeholders = spec
         .members
         .iter()
@@ -316,7 +329,7 @@ pub fn query_capability_sli(
                     COUNT(DISTINCT CASE WHEN status = 'operational'
                                         THEN provider_name END) AS available
              FROM status_checks
-             WHERE ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?2)
+             WHERE ts >= ?2 AND ts < ?3
                AND service_name <> '{obs}'
                AND provider_name IN ({placeholders})
              GROUP BY ts)
@@ -325,7 +338,8 @@ pub fn query_capability_sli(
     let mut stmt = conn.prepare(&sql)?;
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![
         Box::new(spec.min_available.max(1) as i64),
-        Box::new(format!("-{days} days")),
+        Box::new(day_start_ts(from)),
+        Box::new(to.map_or_else(|| OPEN_END.to_owned(), day_start_ts)),
     ];
     for (id, _) in &spec.members {
         params.push(Box::new(id.clone()));
@@ -706,30 +720,57 @@ fn leak(s: String) -> &'static str {
     }
 }
 
-/// `/api/v1/status/history` rollup: daily uptime per region/service/provider.
-pub fn query_history(
-    db: &Db,
-    days: i64,
+/// One daily rollup row: (day, region, service, provider, uptime %, mean
+/// latency ms, outage incidents).
+type RollupRow = (String, String, String, String, f64, f64, i64);
+
+/// An upper bound past any `ts` this table holds, for an open-ended range.
+const OPEN_END: &str = "9999-12-31T00:00:00Z";
+
+/// How far before a range the outage `LAG` reads, so the first sample of a day
+/// is compared with the last sample of the day before rather than with nothing.
+/// A series is sampled every poll (60 s by default), so an hour always holds
+/// its previous sample.
+const LAG_LOOKBACK_SECS: i64 = 3600;
+
+/// A day counts as closed, and so cacheable, only this long after it ended: a
+/// poll that started before midnight writes its rows a few seconds after it.
+const SETTLE_SECS: i64 = 300;
+
+fn day_start_ts(day: chrono::NaiveDate) -> String {
+    format!("{}T00:00:00Z", day.format("%Y-%m-%d"))
+}
+
+/// The first day of a `days`-day window: midnight UTC `days` days ago.
+///
+/// The window used to start at exactly `now - days`, so its first day was a
+/// sliver that moved every minute. Starting on a day boundary makes that day a
+/// whole day, and makes every day but the last few fixed, which is what lets
+/// [`HistoryCache`] keep them.
+fn window_start(days: i64) -> chrono::NaiveDate {
+    chrono::Utc::now().date_naive() - chrono::Duration::days(days)
+}
+
+/// Daily rollup rows for the days in `[from, to)` (`to = None`: up to now).
+fn rollup_rows(
+    conn: &Connection,
+    from: chrono::NaiveDate,
+    to: Option<chrono::NaiveDate>,
     region: Option<&str>,
-    specs: &[crate::capability::CapabilitySpec],
-) -> Result<Vec<HistoryDay>> {
-    // Capability SLIs are computed per spec across the whole window, then
-    // attached per day.
-    let mut sli_by_spec: Vec<(&crate::capability::CapabilitySpec, BTreeMap<String, f64>)> =
-        Vec::new();
-    for spec in specs {
-        match query_capability_sli(db, days, spec) {
-            Ok(m) => sli_by_spec.push((spec, m)),
-            Err(e) => tracing::warn!(error = %e, id = %spec.id, "capability SLI query failed"),
-        }
-    }
-    let conn = db.lock().map_err(|_| anyhow::anyhow!("db poisoned"))?;
-    let since = format!("-{days} days");
+) -> Result<Vec<RollupRow>> {
+    let lookback = (from.and_hms_opt(0, 0, 0).expect("midnight").and_utc()
+        - chrono::Duration::seconds(LAG_LOOKBACK_SECS))
+    .format("%Y-%m-%dT%H:%M:%SZ")
+    .to_string();
+    let upper = to.map_or_else(|| OPEN_END.to_owned(), day_start_ts);
+    let from_day = from.format("%Y-%m-%d").to_string();
     // `outages` counts INCIDENTS, not polls: a row is an incident only when the
     // previous sample of the same series was not already an outage. Summing
     // `status='outage'` counted one "outage" per poll, so a single sustained
     // failure published as 1438 outages in a day — a number that says nothing
     // about how often the thing actually broke. LAG() gives us the transition.
+    // The inner scan starts LAG_LOOKBACK_SECS early so that holds across the
+    // range's first midnight; the outer `day >= ?3` drops the lookback rows.
     let mut sql = String::from(
         "SELECT day, region, service_name, provider_name,
                 AVG(CASE WHEN status='operational' THEN 100.0 ELSE 0.0 END) AS uptime,
@@ -742,13 +783,15 @@ pub fn query_history(
                        PARTITION BY region, service_name, provider_name ORDER BY ts
                    ) AS prev
             FROM status_checks
-            WHERE ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)
+            WHERE ts >= ?1 AND ts < ?2
               AND service_name <> 'observation'",
     );
     if region.is_some() {
-        sql.push_str(" AND region = ?2");
+        sql.push_str(" AND region = ?4");
     }
-    sql.push_str(" ) GROUP BY day, region, service_name, provider_name ORDER BY day");
+    sql.push_str(
+        " ) WHERE day >= ?3 GROUP BY day, region, service_name, provider_name ORDER BY day",
+    );
 
     let mut stmt = conn.prepare(&sql)?;
     let map_row = |r: &rusqlite::Row| {
@@ -762,14 +805,170 @@ pub fn query_history(
             r.get::<_, i64>(6)?,    // outages
         ))
     };
-    let rows: Vec<_> = if let Some(reg) = region {
-        stmt.query_map(rusqlite::params![since, reg], map_row)?
+    let rows = if let Some(reg) = region {
+        stmt.query_map(rusqlite::params![lookback, upper, from_day, reg], map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
-        stmt.query_map(rusqlite::params![since], map_row)?
+        stmt.query_map(rusqlite::params![lookback, upper, from_day], map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
+    Ok(rows)
+}
 
+/// `/api/v1/status/history` rollup: daily uptime per region/service/provider.
+///
+/// Computes every day from the raw samples. The endpoint goes through
+/// [`query_history_cached`], which returns the same answer.
+#[cfg(test)]
+pub fn query_history(
+    db: &Db,
+    days: i64,
+    region: Option<&str>,
+    specs: &[crate::capability::CapabilitySpec],
+) -> Result<Vec<HistoryDay>> {
+    let from = window_start(days);
+    let conn = db.lock().map_err(|_| anyhow::anyhow!("db poisoned"))?;
+    let rows = rollup_rows(&conn, from, None, region)?;
+    let mut sli_by_spec = Vec::new();
+    for spec in specs {
+        match sli_rows(&conn, from, None, spec) {
+            Ok(m) => sli_by_spec.push((spec, m)),
+            Err(e) => tracing::warn!(error = %e, id = %spec.id, "capability SLI query failed"),
+        }
+    }
+    drop(conn);
+    Ok(assemble_history(rows, &sli_by_spec))
+}
+
+/// Closed days of the history rollup, kept in memory.
+///
+/// The rollup was recomputed from the raw samples on every request: 30 days on
+/// the production node is 1.34 M rows, 11.4 s of CPU for the main query alone
+/// plus one scan per capability SLI, all under the store's one connection lock.
+/// The first load of https://ciris.ai/status measured 9.5 s, and 39.8 s for a
+/// request queued behind another one. A finished day cannot change, so it is
+/// computed once; only the days not yet settled are read live.
+#[derive(Default)]
+pub struct HistoryCache {
+    inner: Mutex<HistoryCacheInner>,
+}
+
+#[derive(Default)]
+struct HistoryCacheInner {
+    /// (region filter, day) -> that day's rollup rows.
+    rollups: std::collections::HashMap<(Option<String>, chrono::NaiveDate), Vec<RollupRow>>,
+    /// (capability definition, day) -> that day's SLI, `None` when unmeasured.
+    slis: std::collections::HashMap<(String, chrono::NaiveDate), Option<f64>>,
+}
+
+/// What a capability SLI depends on. A changed pool definition is a different
+/// key, so its days are recomputed rather than read from the old definition's.
+fn spec_key(spec: &crate::capability::CapabilitySpec) -> String {
+    let members: Vec<&str> = spec.members.iter().map(|(m, _)| m.as_str()).collect();
+    format!("{}|{}|{}", spec.id, spec.min_available, members.join(","))
+}
+
+fn days_in(
+    from: chrono::NaiveDate,
+    to: chrono::NaiveDate,
+) -> impl Iterator<Item = chrono::NaiveDate> {
+    from.iter_days().take_while(move |d| *d < to)
+}
+
+/// [`query_history`] with closed days served from `cache`.
+///
+/// One caller computes at a time (the cache lock is held throughout), so two
+/// first loads do not run the same scan twice.
+pub fn query_history_cached(
+    db: &Db,
+    cache: &HistoryCache,
+    days: i64,
+    region: Option<&str>,
+    specs: &[crate::capability::CapabilitySpec],
+) -> Result<Vec<HistoryDay>> {
+    let now = chrono::Utc::now();
+    let from = window_start(days);
+    // Days before `settled` are closed and cacheable; `settled` onwards is live.
+    let settled = (now - chrono::Duration::seconds(SETTLE_SECS))
+        .date_naive()
+        .max(from);
+    let region_key = region.map(str::to_owned);
+
+    let mut cache = cache
+        .inner
+        .lock()
+        .map_err(|_| anyhow::anyhow!("history cache poisoned"))?;
+    let conn = db.lock().map_err(|_| anyhow::anyhow!("db poisoned"))?;
+
+    // Fill the closed days not yet held, in one scan from the earliest missing.
+    if let Some(lo) =
+        days_in(from, settled).find(|d| !cache.rollups.contains_key(&(region_key.clone(), *d)))
+    {
+        let mut by_day: BTreeMap<String, Vec<RollupRow>> = BTreeMap::new();
+        for row in rollup_rows(&conn, lo, Some(settled), region)? {
+            by_day.entry(row.0.clone()).or_default().push(row);
+        }
+        for d in days_in(lo, settled) {
+            let rows = by_day
+                .remove(&d.format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            cache.rollups.insert((region_key.clone(), d), rows);
+        }
+    }
+    let mut rows: Vec<RollupRow> = days_in(from, settled)
+        .flat_map(|d| {
+            cache
+                .rollups
+                .get(&(region_key.clone(), d))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    rows.extend(rollup_rows(&conn, settled, None, region)?);
+
+    let mut sli_by_spec = Vec::new();
+    for spec in specs {
+        let key = spec_key(spec);
+        let mut by_day: BTreeMap<String, f64> = BTreeMap::new();
+        let result = (|| -> Result<()> {
+            if let Some(lo) =
+                days_in(from, settled).find(|d| !cache.slis.contains_key(&(key.clone(), *d)))
+            {
+                let fresh = sli_rows(&conn, lo, Some(settled), spec)?;
+                for d in days_in(lo, settled) {
+                    let v = fresh.get(&d.format("%Y-%m-%d").to_string()).copied();
+                    cache.slis.insert((key.clone(), d), v);
+                }
+            }
+            for d in days_in(from, settled) {
+                if let Some(Some(v)) = cache.slis.get(&(key.clone(), d)) {
+                    by_day.insert(d.format("%Y-%m-%d").to_string(), *v);
+                }
+            }
+            by_day.extend(sli_rows(&conn, settled, None, spec)?);
+            Ok(())
+        })();
+        match result {
+            Ok(()) => sli_by_spec.push((spec, by_day)),
+            Err(e) => tracing::warn!(error = %e, id = %spec.id, "capability SLI query failed"),
+        }
+    }
+    drop(conn);
+
+    // Bound the cache: nothing older than the longest window the endpoint serves.
+    let oldest = now.date_naive() - chrono::Duration::days(366);
+    cache.rollups.retain(|(_, d), _| *d >= oldest);
+    cache.slis.retain(|(_, d), _| *d >= oldest);
+    drop(cache);
+
+    Ok(assemble_history(rows, &sli_by_spec))
+}
+
+/// Fold rollup rows and per-day SLIs into the response days.
+fn assemble_history(
+    rows: Vec<RollupRow>,
+    sli_by_spec: &[(&crate::capability::CapabilitySpec, BTreeMap<String, f64>)],
+) -> Vec<HistoryDay> {
     // Group by day → per-region nested services + a flat "region.service.provider".
     // (nested per-region services, flat region.service.provider) for one day.
     type DayRollup = (
@@ -811,7 +1010,7 @@ pub fn query_history(
             mean_uptime(flat.values())
         };
         let mut capabilities: BTreeMap<String, CapabilitySli> = BTreeMap::new();
-        for (spec, by_day) in &sli_by_spec {
+        for (spec, by_day) in sli_by_spec {
             if let Some(pct) = by_day.get(&date) {
                 capabilities.insert(
                     spec.id.clone(),
@@ -876,7 +1075,7 @@ pub fn query_history(
             status: crate::model::day_status(overall),
         });
     }
-    Ok(out)
+    out
 }
 
 fn mean_uptime<'a>(it: impl Iterator<Item = &'a ServiceUptime>) -> f64 {
@@ -1822,5 +2021,147 @@ mod counter_tests {
         let t = TmpDb::new("absent");
         let db = init(t.path()).expect("init");
         assert_eq!(counter_get(&db, "never.written"), 0);
+    }
+}
+
+#[cfg(test)]
+mod history_cache_tests {
+    use super::repair_tests::{insert, insert_region, tmp_db};
+    use super::*;
+
+    fn day(offset: i64) -> String {
+        (chrono::Utc::now().date_naive() - chrono::Duration::days(offset))
+            .format("%Y-%m-%d")
+            .to_string()
+    }
+
+    /// Five days of samples, two regions, an outage that spans a midnight, and
+    /// pool members for the default capability specs.
+    fn seeded() -> Db {
+        let db = init(&tmp_db()).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            for off in 0..5 {
+                let d = day(off);
+                for (t, st) in [
+                    ("00:00:30", "outage"),
+                    ("06:00:00", "operational"),
+                    ("12:00:00", "degraded"),
+                ] {
+                    insert(&conn, &format!("{d}T{t}Z"), "cirisproxy", "service", st);
+                    insert_region(
+                        &conn,
+                        &format!("{d}T{t}Z"),
+                        "cirisproxy",
+                        "service",
+                        "eu",
+                        "operational",
+                    );
+                    insert_region(
+                        &conn,
+                        &format!("{d}T{t}Z"),
+                        "cirisproxy",
+                        "deepinfra",
+                        "global",
+                        st,
+                    );
+                    insert_region(
+                        &conn,
+                        &format!("{d}T{t}Z"),
+                        "cirisproxy",
+                        "groq",
+                        "global",
+                        "operational",
+                    );
+                }
+                // The outage at 00:00:30 continues one that began before
+                // midnight: it is not a new incident.
+                insert(
+                    &conn,
+                    &format!("{d}T23:59:50Z"),
+                    "cirisproxy",
+                    "service",
+                    "outage",
+                );
+            }
+        }
+        db
+    }
+
+    fn json(days: &[HistoryDay]) -> serde_json::Value {
+        serde_json::to_value(days).unwrap()
+    }
+
+    #[test]
+    fn cached_answer_equals_the_full_recompute() {
+        let db = seeded();
+        let specs = crate::capability::default_specs();
+        let cache = HistoryCache::default();
+        for region in [None, Some("us")] {
+            let full = query_history(&db, 30, region, &specs).unwrap();
+            let cold = query_history_cached(&db, &cache, 30, region, &specs).unwrap();
+            let warm = query_history_cached(&db, &cache, 30, region, &specs).unwrap();
+            assert_eq!(json(&cold), json(&full), "cold fill, region {region:?}");
+            assert_eq!(json(&warm), json(&full), "from cache, region {region:?}");
+        }
+        // The outage across midnight is ONE incident on the later day, because
+        // the lookback hands the day's first sample its predecessor.
+        let full = query_history(&db, 30, Some("us"), &specs).unwrap();
+        let d2 = full.iter().find(|d| d.date == day(2)).unwrap();
+        assert_eq!(d2.services["us.cirisproxy.service"].outage_count, 1);
+    }
+
+    #[test]
+    fn closed_days_come_from_the_cache_and_today_stays_live() {
+        let db = seeded();
+        let cache = HistoryCache::default();
+        let before = query_history_cached(&db, &cache, 30, None, &[]).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            // A late row in a closed day is not re-read...
+            insert(
+                &conn,
+                &format!("{}T13:00:00Z", day(3)),
+                "cirisproxy",
+                "service",
+                "outage",
+            );
+            // ...a new row today is.
+            insert(
+                &conn,
+                &format!("{}T00:00:40Z", day(0)),
+                "cirisproxy",
+                "late",
+                "outage",
+            );
+        }
+        let after = query_history_cached(&db, &cache, 30, None, &[]).unwrap();
+        let pick = |v: &[HistoryDay], d: &str| {
+            serde_json::to_value(v.iter().find(|x| x.date == d).unwrap()).unwrap()
+        };
+        assert_eq!(
+            pick(&after, &day(3)),
+            pick(&before, &day(3)),
+            "closed day is cached"
+        );
+        let today = after.iter().find(|x| x.date == day(0)).unwrap();
+        assert!(
+            today.services.contains_key("us.cirisproxy.late"),
+            "today is read live"
+        );
+    }
+
+    #[test]
+    fn a_changed_pool_definition_is_not_served_the_old_sli() {
+        let db = seeded();
+        let cache = HistoryCache::default();
+        let mut specs = crate::capability::default_specs();
+        let _ = query_history_cached(&db, &cache, 30, None, &specs).unwrap();
+        for s in &mut specs {
+            s.min_available += 1;
+        }
+        let full = query_history(&db, 30, None, &specs).unwrap();
+        let cached = query_history_cached(&db, &cache, 30, None, &specs).unwrap();
+        assert_eq!(json(&cached), json(&full));
     }
 }
