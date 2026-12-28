@@ -31,32 +31,9 @@
 //! module is just the envelope shape + the sign-and-put recipe, driven from the
 //! adapter's `run_lifecycle` loop.
 
-use serde::Serialize;
-use serde_json::{json, Value};
-
-use crate::probe::Probe;
-
-/// The CEG dimension we emit on. Open-vocab leaf — verified against persist
-/// v31.2.0 to be absent from `default_reserved_prefix_rules` (the reserved set
-/// is `system:`, `audit_chain:`, `corpus_health:`, `identity_continuity:`,
-/// `federation_directory:`, `transparency_log:cosigned:`), so no substrate role
-/// is required to emit it. Versioned (`:v1`) to satisfy persist's default
-/// `DimensionAdmissionPolicy { require_version_segment: true }` (admission.rs
-/// §T3) so the emit survives a deployment that turns the admission gate on.
+/// The CEG dimension we emit on. Written by persist's own producer
+/// (`ask::produce::reachability_observation`); kept here for logs and tests.
 pub const DIMENSION: &str = "observation:reachability:v1";
-
-/// `witness_relation` — we witnessed our OWN probe. Nothing validates this
-/// field (no closed vocabulary, no gate), which is the reason to state it
-/// accurately rather than a reason not to: `external` next to
-/// `attester == attested` was false.
-pub const WITNESS_RELATION_SELF: &str = "self";
-
-/// `stake` — the monitor is reputationally accountable for its claims.
-pub const STAKE_REPUTATIONAL: &str = "reputational";
-
-/// CEG `attestation_type` for state claims (matches
-/// `ciris_server::ciris_persist::federation::types::attestation_type::SCORES`).
-pub const ATTESTATION_TYPE_SCORES: &str = "scores";
 
 /// Map a component health string → the CEG `scores` value:
 /// operational `+1.0` / degraded `0.0` / outage `-1.0`.
@@ -70,149 +47,57 @@ pub fn liveness_score(status: &str) -> f64 {
     }
 }
 
-/// `epistemic_mode` (§2 Flow B): a direct probe vs a proxy-folded observation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-#[allow(dead_code)] // `Direct` is the direct-/health-probe variant; the loop
-                    // currently folds region/proxy self-reports → `Derivative`.
-pub enum EpistemicMode {
-    /// We probed the target ourselves (the keyed service's `/health`).
-    Direct,
-    /// Folded in from a proxy/upstream self-report (provider/region evidence).
-    Derivative,
-}
-
-impl EpistemicMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            EpistemicMode::Direct => "direct",
-            EpistemicMode::Derivative => "derivative",
-        }
-    }
-}
-
-/// One piece of evidence behind an observation.
-///
-/// Since the cut-over to per-target rows, an observed target is a SUBJECT in its
-/// own right (`observed`), so this is no longer the place non-keyed infra hides.
-/// It carries what sat behind one target's verdict — the upstream's own opinion
-/// of itself, the probe detail — rather than the whole fabric folded flat.
-#[derive(Clone, Debug, Serialize)]
-pub struct EvidenceRef {
-    /// e.g. `"provider:openrouter"`, `"region:us"`, `"probe:billing.us"`.
-    pub ref_id: String,
-    /// The observed component status (operational/degraded/outage).
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub latency_ms: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-}
-
-impl EvidenceRef {
-    #[allow(dead_code)] // convenience ctor for direct-probe evidence folding
-    pub fn from_probe(ref_id: impl Into<String>, p: &Probe) -> Self {
-        EvidenceRef {
-            ref_id: ref_id.into(),
-            status: p.status.to_string(),
-            latency_ms: p.latency_ms,
-            detail: p.message.clone(),
-        }
-    }
-}
-
-/// The full CEG `observation:reachability` `scores` envelope, **one per observed
-/// target**. This is the canonical-signing payload (the JCS bytes signed).
+/// One `observation:reachability` claim, **one per observed target**.
 ///
 /// One row per target rather than one folded row for the whole fabric: the old
-/// shape named its targets only in a prose `context` and in `evidence_refs`, so
-/// no consumer could ask the corpus what we had seen of *billing*. Per-subject
-/// rows are also what `resolve_scores` folds per attester, which is the
-/// mechanism a second vantage needs (`FSD/MULTI_VANTAGE.md` §4).
+/// shape named its targets only in prose, so no consumer could ask the corpus
+/// what we had seen of *billing*. Per-subject rows are also what a second
+/// vantage needs (`FSD/MULTI_VANTAGE.md` §4).
+///
+/// The members are the ones the family registers (CC 3.1.9.4). Since persist
+/// v62 a row is a closed statement, not free JSON: the prose `context`, the
+/// inline evidence objects, `stake` and `epistemic_mode` have no member there
+/// and are no longer signed. What told direct from derivative is still on the
+/// row: a derivative observation carries `via`. The detail itself is served by
+/// `/api/v1/status`.
 #[derive(Clone, Debug)]
 pub struct ObservationEnvelope {
     /// **What we observed**, as a stable id in the same vocabulary the history
-    /// tables and `EvidenceRef`s use: `service:us.billing`, `provider:groq`,
-    /// `auth:google_oauth`. Not a federation key — these have none, which is
-    /// precisely why the claim is first-person (see the module doc).
+    /// tables use: `service:us.billing`, `provider:groq`, `auth:google_oauth`.
+    /// Not a federation key: these have none, which is precisely why the claim
+    /// is first-person (see the module doc), and the producer refuses one.
     pub observed: String,
-    /// The endpoint we actually hit, when we hit one directly. Absent for a
-    /// derivative observation, where we hit something else and it told us.
+    /// The endpoint we actually hit, when we hit one directly.
     pub endpoint: Option<String>,
     /// For a derivative observation: WHO told us, in the same id vocabulary.
-    /// `epistemic_mode: derivative` without this is an unattributable rumour.
+    /// Absent means we made the request ourselves.
     pub via: Option<String>,
     /// `+1.0 | 0.0 | -1.0` (operational/degraded/outage).
     pub score: f64,
-    /// How long it took, when we timed it ourselves. The measurement IS the
-    /// observation — a score with no latency is a verdict with its evidence
-    /// removed, and a second vantage disagreeing about a subject wants to
-    /// compare these, not just the signs.
+    /// How long it took, when we timed it ourselves.
     pub latency_ms: Option<i64>,
     /// Probe certainty `[0,1]`.
     pub confidence: f64,
-    /// Human detail for the target (e.g. `"US (Chicago) — billing"`).
-    pub context: String,
-    /// What sat behind this one target's verdict — the upstream's own opinion,
-    /// the region, the probe. Evidence for THIS observation, not a dumping
-    /// ground for the whole fabric as in the folded shape.
-    pub evidence: Vec<EvidenceRef>,
-    /// `now + observation cadence` (freshness; becomes the row's `expires_at`).
-    ///
-    /// This tracks `status.observation.poll_secs`, NOT the probe cadence: the
-    /// signed plane is metered (`PeerWriteQuota`, 14,400 rows/day keyed on the
-    /// author) and per-target rows at probe cadence would spend all of it. An
-    /// expiry that outruns the emit cadence would be the worse error — a
-    /// consumer would read a row as current after we stopped refreshing it.
+    /// End of the freshness window. Tracks `status.observation_secs`, NOT the
+    /// probe cadence: an expiry that outruns the emit cadence would let a
+    /// consumer read a row as current after we stopped refreshing it.
     pub valid_until: chrono::DateTime<chrono::Utc>,
-    /// When the observation was made. (`emit_attestation_self` stamps the row's
-    /// `asserted_at` itself, CIRISStatus#31, so this is retained for the adapter's
-    /// own bookkeeping / future envelope enrichment.)
-    #[allow(dead_code)]
+    /// When the observation was made.
     pub asserted_at: chrono::DateTime<chrono::Utc>,
-    pub epistemic_mode: EpistemicMode,
 }
 
 impl ObservationEnvelope {
-    /// Build the `scores` envelope JSON — the exact object that gets
-    /// JCS-canonicalized and hybrid-signed. Stable key set; numbers are plain
-    /// JSON numbers (JCS-safe: small integers/one-dp confidences).
-    ///
-    /// No `vantage` member, deliberately (`FSD/MULTI_VANTAGE.md` §3):
-    /// `attesting_key_id` IS the vantage, it is already a filter axis, and one
-    /// node does not observe from several places. The temptation arrives with
-    /// per-target rows and is refused on the same grounds.
-    pub fn to_envelope(&self) -> Value {
-        let mut v = json!({
-            "dimension": DIMENSION,
-            "observed": self.observed,
-            "score": self.score,
-            "confidence": self.confidence,
-            "context": self.context,
-            "evidence_refs": self.evidence,
-            "valid_until": rfc3339(self.valid_until),
-            "epistemic_mode": self.epistemic_mode.as_str(),
-            "witness_relation": WITNESS_RELATION_SELF,
-            "stake": STAKE_REPUTATIONAL,
-        });
-        // Absent rather than null: a JCS-canonicalized envelope is the signed
-        // byte string, so an optional member that is sometimes `null` and
-        // sometimes missing is two shapes for one claim.
-        if let Some(e) = &self.endpoint {
-            v["endpoint"] = json!(e);
+    /// The word the producer takes for our score (the inverse of
+    /// [`liveness_score`]).
+    fn score_word(&self) -> &'static str {
+        if self.score > 0.0 {
+            crate::model::OPERATIONAL
+        } else if self.score < 0.0 {
+            crate::model::OUTAGE
+        } else {
+            crate::model::DEGRADED
         }
-        if let Some(via) = &self.via {
-            v["via"] = json!(via);
-        }
-        if let Some(ms) = self.latency_ms {
-            v["latency_ms"] = json!(ms);
-        }
-        v
     }
-}
-
-fn rfc3339(t: chrono::DateTime<chrono::Utc>) -> String {
-    t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 /// Map a `ProviderDetail.source` to the id of whoever told us.
@@ -253,7 +138,8 @@ pub struct EmitRecord {
 ///
 /// # Why not just emit everything, every cycle
 ///
-/// Because storage is not free and expiry is not deletion. Re-signing an
+/// Because storage is not free, expiry is not deletion, and since persist v62
+/// nothing deletes a row we signed (see `Config::observation_seconds`). Re-signing an
 /// unchanged verdict every cycle produced 30,781 rows in a week on the US node,
 /// 95% of which were expired the moment they were written and then kept
 /// forever — inside a 388MB corpus on a 3.9GB box. A signed claim that repeats
@@ -285,9 +171,8 @@ pub fn emit_due(
 /// sign — **the whole emit set for a cycle**, so its size is the thing to look
 /// at when reasoning about the write quota (`Config::observation_seconds`).
 ///
-/// Direct targets (we made the request) carry `endpoint` and
-/// `epistemic_mode: direct`. Everything a service told us about its own
-/// upstreams is `derivative` and carries `via`: we did not touch Groq, we
+/// Direct targets (we made the request) carry `endpoint`. Everything a service told us about its own
+/// upstreams is derivative and carries `via`: we did not touch Groq, we
 /// touched the proxy and it told us about Groq. Collapsing those two into one
 /// claim is how a proxy outage reads as eight provider outages.
 pub fn observation_envelopes(
@@ -301,32 +186,19 @@ pub fn observation_envelopes(
                     endpoint: Option<String>,
                     via: Option<String>,
                     status: &str,
-                    latency_ms: Option<i64>,
-                    context: String,
-                    evidence: Vec<EvidenceRef>| {
-        let epistemic_mode = if via.is_some() {
-            EpistemicMode::Derivative
-        } else {
-            EpistemicMode::Direct
-        };
+                    latency_ms: Option<i64>| {
+        // A derivative claim is worth less than one we made ourselves, and
+        // saying so is the honest use of the field.
+        let confidence = if via.is_none() { 0.9 } else { 0.7 };
         out.push(ObservationEnvelope {
             observed,
             endpoint,
             via,
             score: liveness_score(status),
             latency_ms,
-            // A derivative claim is worth less than one we made ourselves, and
-            // saying so is the honest use of the field.
-            confidence: if epistemic_mode == EpistemicMode::Direct {
-                0.9
-            } else {
-                0.7
-            },
-            context,
-            evidence,
+            confidence,
             valid_until,
             asserted_at: now,
-            epistemic_mode,
         });
     };
 
@@ -339,28 +211,12 @@ pub fn observation_envelopes(
                 "proxy" => r.proxy_url.clone(),
                 _ => None,
             });
-            // The service's own opinion of itself, kept as evidence rather than
-            // folded into our verdict — it counts pooled providers we do not.
-            let evidence = summ
-                .upstream_status
-                .as_ref()
-                .map(|u| {
-                    vec![EvidenceRef {
-                        ref_id: format!("upstream:{region_key}.{svc}"),
-                        status: u.clone(),
-                        latency_ms: summ.latency_ms,
-                        detail: Some("the service's own verdict".into()),
-                    }]
-                })
-                .unwrap_or_default();
             push(
                 format!("service:{region_key}.{svc}"),
                 endpoint,
                 None,
                 &summ.status,
                 summ.latency_ms,
-                format!("{} — {}", region.name, summ.name),
-                evidence,
             );
         }
     }
@@ -381,8 +237,6 @@ pub fn observation_envelopes(
             None,
             &infra.status,
             infra.latency_ms,
-            infra.name.clone(),
-            Vec::new(),
         );
     }
 
@@ -420,8 +274,6 @@ pub fn observation_envelopes(
                 via,
                 &d.status,
                 d.latency_ms,
-                source,
-                Vec::new(),
             );
         }
     }
@@ -436,81 +288,77 @@ pub fn observation_envelopes(
 // ─────────────────────────────────────────────────────────────────────────────
 
 use anyhow::Result;
+use ciris_server::ciris_persist::ask::produce::{
+    reachability_observation, BindingScope, Pen, ReachabilityObservation,
+};
+use ciris_server::ciris_persist::federation::edition2::ingest::StatementOutcome;
+use ciris_server::ciris_persist::federation::edition2::names::RowId;
+use ciris_server::ciris_persist::federation::edition2::produce::signer_identity;
 use ciris_server::ciris_persist::prelude::Engine;
-// v9.0.0 federation-tier ingest gate (CC 5.3.2.4.3.1) re-derives the signed
-// canonical bytes via `ceg_produce_canonicalize` (the PRODUCE-side JCS gate)
-// and cross-checks `SHA-256(canonical) == original_content_hash` before a
-// Strict hybrid-verify. Emit MUST sign over THESE bytes.
 
-/// Sign + emit ONE `observation:reachability` `scores` attestation — one
-/// observed target — via persist's `emit_attestation_self` (CIRISStatus#31),
-/// returning the row's `attestation_id`.
-///
-/// `engine` is the node's shared persist `Engine` (from
-/// [`ciris_server::AdapterContext::engine`]); the federation directory the row is
-/// written to is `engine.sqlite_backend()`. `key_id` is the node's federation
-/// `key_id` (the attesting steward identity ciris-server already self-registered)
-/// — passed for logging/clarity; the actual attesting key comes from the engine's
-/// current signer alias.
-///
-/// Recipe mirrors persist's native produce path AND the v9.0.0 federation-tier
-/// ingest gate, which re-derives + verifies against EXACTLY these bytes:
-///   1. build the envelope JSON ([`ObservationEnvelope::to_envelope`]),
-///   2. JCS-canonicalize it via the PRODUCE gate (`ceg_produce_canonicalize`),
-///   3. `original_content_hash = hex(SHA-256(canonical))`,
-///   4. `Engine::sign_hybrid(canonical)` → Ed25519 + ML-DSA-65 (base64),
-///   5. assemble a federation-tier [`Attestation`] and `put_attestation`.
-pub async fn emit_observation(
-    engine: &Engine,
-    key_id: &str,
-    env: &ObservationEnvelope,
-) -> Result<String> {
-    let _ = key_id;
-    // CIRISStatus#31 — emit via persist's `Engine::emit_attestation_self`
-    // (CIRISPersist#248) rather than hand-rolling the row. The old path set
-    // `attesting_key_id`/`scrub_key_id = engine.signer().current_alias()` — the
-    // RAW keystore alias `ciris-status-1` — but `serve_with_adapter` enrolls this
-    // node into `federation_keys` under the DERIVED key_id `ciris-status-1-<fp>`
-    // (CIRISServer#27). So every liveness emit was refused with
-    // "ciris-status-1 does not exist in federation_keys". `emit_attestation_self`
-    // derives `attesting_key_id`/`scrub_key_id` internally from the engine's own
-    // composed signer (the #247 floor — never a caller alias), canonicalizes +
-    // hybrid-signs, and assembles the federation-tier row — so it CANNOT pick the
-    // raw form.
-    //
-    // `attested_key_id = None` defaults it to the same derived self key, and here
-    // that is the CORRECT subject rather than a tolerated one: the row asserts an
-    // observation, and the observation is ours. The thing observed has no
-    // federation key — which is exactly why the claim is first-person — and it
-    // rides the envelope's `observed` member.
-    use ciris_server::ciris_persist::federation::EmitAttestationInput;
-
-    // persist #519/#527 added an explicit write-side cohort_scope: write and read
-    // must not share one default. `federation` is correct here for the same reason
-    // the server's capacity scorer uses it — a liveness score is a REPUTATIONAL
-    // claim published so peers can read it. Defaulting this to `self` would leave
-    // every status score born (self, local) and unpromotable, which is precisely
-    // how the trace plane shipped zero rows for eight releases while staying green.
-    //
-    // `subject_key_ids` stays EMPTY. It is not a label slot for the observed
-    // target: under CIRISPersist#643 a canonical binding hash there confers
-    // revocation authority (`resolve_withdraws_admission_rule` rule 2), and the
-    // previous shape put our own key in it, which named a subject that added
-    // nothing and claimed authority over ourselves.
-    let mut input = EmitAttestationInput::with_envelope(
-        ATTESTATION_TYPE_SCORES,
-        ciris_server::ciris_persist::federation::envelope::EnvelopeCore::from_value(
-            env.to_envelope(),
-        )?,
-        ciris_server::ciris_persist::federation::types::cohort_scope::FEDERATION,
-    )
-    .with_weight(Some(env.confidence));
-    input.expires_at = Some(env.valid_until);
-
-    engine
-        .emit_attestation_self(input)
+/// The key this node signs with, as persist's producers take it.
+async fn node_pen(engine: &Engine) -> Result<Pen> {
+    let signer = engine
+        .composite_signer("ciris_status.observation")
+        .map_err(|e| anyhow::anyhow!("this node's signing key: {e}"))?;
+    let (kid, iss) = signer_identity(signer)
         .await
-        .map_err(|e| anyhow::anyhow!("emit_attestation_self({DIMENSION}): {e}"))
+        .map_err(|e| anyhow::anyhow!("this node's identity: {e}"))?;
+    Ok(Pen { kid, iss })
+}
+
+/// Sign + store ONE `observation:reachability` row (one observed target) in
+/// this node's own corpus, returning its row id (hex).
+///
+/// Persist v62 replaced the JSON-envelope producer. `emit_attestation_self`
+/// still EXISTS and still compiles, but answers `Unsupported` at run time, so
+/// the tests below read the row back rather than trust the call. The path now
+/// is persist's own drafter for this family (CIRISPersist#1340), signed by the
+/// engine, put through the statement door.
+///
+/// The row is ours by construction: the drafter takes no subject, so
+/// signer == subject. It is placed at `federation` because it is published for
+/// peers to read; a `self` placement would never leave this node.
+pub async fn emit_observation(engine: &Engine, env: &ObservationEnvelope) -> Result<String> {
+    let pen = node_pen(engine).await?;
+    let ms = |t: chrono::DateTime<chrono::Utc>| u64::try_from(t.timestamp_millis()).unwrap_or(0);
+    let draft = reachability_observation(
+        &pen,
+        &ReachabilityObservation {
+            observed: &env.observed,
+            endpoint: env.endpoint.as_deref(),
+            via: env.via.as_deref(),
+            score: env.score_word(),
+            latency_ms: env.latency_ms.and_then(|v| u64::try_from(v).ok()),
+            confidence: Some(env.confidence),
+            evidence_refs: &[],
+            asserted_at_ms: ms(env.asserted_at),
+            valid_until_ms: Some(ms(env.valid_until)),
+            at: BindingScope::Federation,
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("draft {DIMENSION}: {e}"))?;
+    let statement = engine
+        .sign_draft(&draft)
+        .await
+        .map_err(|e| anyhow::anyhow!("sign {DIMENSION}: {e}"))?;
+    Ok(store_row(engine, &statement).await?.hex())
+}
+
+/// Put one signed row through the statement door and insist that it STANDS.
+///
+/// The door also answers `Ok` for a row it keeps but does not yet count (its
+/// signer's key record is missing, a second voice is awaited). For a row we
+/// meant to publish that is a failure, not a quieter success.
+pub(crate) async fn store_row(engine: &Engine, statement: &[u8]) -> Result<RowId> {
+    match engine
+        .put_edition2_statement(statement, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("statement refused: {e}"))?
+    {
+        StatementOutcome::Row { row_id, .. } => Ok(row_id),
+        other => Err(anyhow::anyhow!("statement held, not standing: {other:?}")),
+    }
 }
 
 #[cfg(test)]
@@ -529,74 +377,6 @@ mod tests {
         chrono::DateTime::parse_from_rfc3339(s)
             .unwrap()
             .with_timezone(&chrono::Utc)
-    }
-
-    fn direct(observed: &str) -> ObservationEnvelope {
-        ObservationEnvelope {
-            observed: observed.into(),
-            endpoint: Some("https://billing.example/health".into()),
-            via: None,
-            score: 1.0,
-            latency_ms: Some(84),
-            confidence: 0.9,
-            context: "US (Chicago) — billing".into(),
-            evidence: vec![EvidenceRef {
-                ref_id: "probe:us.billing".into(),
-                status: "operational".into(),
-                latency_ms: Some(120),
-                detail: None,
-            }],
-            valid_until: at("2026-06-16T00:05:00Z"),
-            asserted_at: at("2026-06-16T00:00:00Z"),
-            epistemic_mode: EpistemicMode::Direct,
-        }
-    }
-
-    #[test]
-    fn envelope_names_what_was_observed() {
-        let v = direct("service:us.billing").to_envelope();
-        assert_eq!(v["dimension"], DIMENSION);
-        assert_eq!(v["score"], 1.0);
-        assert_eq!(v["stake"], STAKE_REPUTATIONAL);
-        assert_eq!(v["epistemic_mode"], "direct");
-        // The point of the cut-over: the target is machine-readable, so a
-        // consumer can ask the corpus what we saw of billing. The folded
-        // `health:liveness` shape named it only in prose.
-        assert_eq!(v["observed"], "service:us.billing");
-        assert_eq!(v["endpoint"], "https://billing.example/health");
-        assert!(v["valid_until"].is_string());
-    }
-
-    #[test]
-    fn witness_relation_is_self_because_the_observation_is_ours() {
-        // `external` next to attester == attested was false. Nothing validates
-        // this field, which is why the test does.
-        let v = direct("service:us.billing").to_envelope();
-        assert_eq!(v["witness_relation"], WITNESS_RELATION_SELF);
-        assert_eq!(WITNESS_RELATION_SELF, "self");
-    }
-
-    #[test]
-    fn no_vantage_member_until_one_node_observes_from_two_places() {
-        // FSD/MULTI_VANTAGE.md §3: `attesting_key_id` IS the vantage. Pinned
-        // because per-target rows are exactly when someone reaches for it.
-        let v = direct("service:us.billing").to_envelope();
-        assert!(v.get("vantage").is_none(), "no vantage member: {v}");
-        assert!(v.get("observer").is_none(), "no observer member: {v}");
-    }
-
-    #[test]
-    fn optional_members_are_absent_not_null() {
-        // The envelope IS the signed byte string. A member that is sometimes
-        // `null` and sometimes missing is two shapes for one claim.
-        let mut env = direct("provider:groq");
-        env.endpoint = None;
-        env.via = Some("service:us.proxy".into());
-        env.epistemic_mode = EpistemicMode::Derivative;
-        let v = env.to_envelope();
-        assert!(v.get("endpoint").is_none(), "endpoint must be absent: {v}");
-        assert_eq!(v["via"], "service:us.proxy");
-        assert_eq!(v["epistemic_mode"], "derivative");
     }
 
     // ── The snapshot → envelope-set builder ──────────────────────────────────
@@ -720,17 +500,12 @@ mod tests {
     fn what_we_probed_is_direct_and_carries_its_endpoint() {
         let envs = built();
         let billing = find(&envs, "service:us.billing");
-        assert_eq!(billing.epistemic_mode, EpistemicMode::Direct);
         assert_eq!(
             billing.endpoint.as_deref(),
             Some("https://billing.example/health")
         );
         assert_eq!(billing.via, None);
         assert_eq!(billing.latency_ms, Some(84));
-        // The service's own verdict is kept as evidence, not folded into ours:
-        // it counts pooled providers we deliberately do not.
-        assert_eq!(billing.evidence.len(), 1);
-        assert_eq!(billing.evidence[0].status, crate::model::DEGRADED);
     }
 
     #[test]
@@ -740,7 +515,6 @@ mod tests {
         // eight independent provider outages.
         let envs = built();
         let groq = find(&envs, "provider:groq");
-        assert_eq!(groq.epistemic_mode, EpistemicMode::Derivative);
         assert_eq!(groq.via.as_deref(), Some("service:us.proxy"));
         assert_eq!(groq.endpoint, None);
         assert!(
@@ -755,7 +529,6 @@ mod tests {
         // their health stopped being a value lifted out of billing's report.
         let envs = built();
         let google = find(&envs, "auth:google_oauth");
-        assert_eq!(google.epistemic_mode, EpistemicMode::Direct);
         assert_eq!(google.via, None);
         assert_eq!(
             google.endpoint.as_deref(),
@@ -851,172 +624,111 @@ mod tests {
             chrono::Duration::minutes(15)
         ));
     }
-
-    #[test]
-    fn a_derivative_observation_names_who_told_us() {
-        // Second-hand knowledge that cannot say whose it is cannot be checked
-        // against the teller later.
-        let mut env = direct("provider:groq");
-        env.epistemic_mode = EpistemicMode::Derivative;
-        env.via = Some("service:us.proxy".into());
-        let v = env.to_envelope();
-        assert_eq!(v["epistemic_mode"], "derivative");
-        assert!(v["via"].is_string());
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Flow B — REAL probe→emit sign path proof. Builds an `ObservationEnvelope`,
-// JCS-canonicalizes via the PRODUCE gate, hybrid-signs, and `put_attestation`s a
-// federation-tier `observation:reachability:v1` row via `emit_observation`. Mirrors the node
-// runtime: the attesting (node) key must be self-registered first (what
-// `serve_with_adapter` does at boot) before the row is admissible.
+// Flow B — the emit path on a real node, and the row READ BACK. "It returned
+// Ok" is not enough here: the producer this replaced still compiles and does
+// nothing.
 // ─────────────────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod flow_b_emit {
     use super::*;
+    use crate::testkit::Party;
+    use ciris_server::ciris_persist::ask::rows::decode_statement;
+    use ciris_server::ciris_verify_core::cde::Value;
+    use ciris_server::ciris_verify_core::namespace_match::family_id;
 
-    use ciris_server::ciris_persist::federation::Error as FederationError;
-    use ciris_server::ciris_persist::prelude::{Engine, LocalSigner, LocalSignerConfig};
-
-    struct SeedDir {
-        dir: std::path::PathBuf,
-    }
-    impl SeedDir {
-        fn new() -> Self {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static CTR: AtomicU64 = AtomicU64::new(0);
-            let n = CTR.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("ciris-status-ceg-seed-{}-{n}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            SeedDir { dir }
-        }
-        fn seed(&self, name: &str, b: [u8; 32]) -> std::path::PathBuf {
-            let p = self.dir.join(name);
-            std::fs::write(&p, b).unwrap();
-            p
-        }
-    }
-    impl Drop for SeedDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    async fn node(key_id: &str) -> (std::sync::Arc<Engine>, SeedDir) {
-        let seeds = SeedDir::new();
-        let ed = seeds.seed("ed.seed", [0x42; 32]);
-        let pqc = seeds.seed("pqc.seed", [0x77; 32]);
-        let signer = std::sync::Arc::new(
-            LocalSigner::from_config(&LocalSignerConfig {
-                key_id: key_id.into(),
-                key_path: ed,
-                pqc_key_id: Some(format!("{key_id}-pqc")),
-                pqc_key_path: Some(pqc),
-            })
-            .expect("LocalSigner::from_config with PQC"),
-        );
-        let engine = std::sync::Arc::new(
-            Engine::with_signer(signer, "sqlite::memory:")
-                .await
-                .expect("Engine::with_signer"),
-        );
-        (engine, seeds)
-    }
-
-    /// Self-register the node's witness key (what ciris-server does at boot) so
-    /// `emit_observation` rows pass the attesting-key gate.
-    async fn register_self_key(engine: &Engine, key_id: &str) {
-        // CIRISStatus#31 — register the engine's OWN DERIVED key_id (what
-        // `serve_with_adapter` does in production and what `emit_attestation_self`
-        // attests under), NOT the raw label. `register_self_federation_key`
-        // derives the key_id internally from the composed signer, so this test
-        // now mirrors the real enrollment the emit relies on.
-        let _ = key_id;
-        match engine
-            .register_self_federation_key(
-                "witness",
-                key_id,
-                None,
-                serde_json::json!({}),
-                Vec::new(),
-            )
-            .await
-        {
-            Ok(_) | Err(FederationError::Conflict(_)) => {}
-            Err(e) => panic!("self-register witness key: {e}"),
-        }
-    }
-
-    fn sample_env(observed: &str) -> ObservationEnvelope {
+    fn sample(observed: &str, status: &str) -> ObservationEnvelope {
+        let now = chrono::Utc::now();
         ObservationEnvelope {
             observed: observed.into(),
             endpoint: Some("https://billing.example/health".into()),
             via: None,
-            score: liveness_score(crate::model::OPERATIONAL),
+            score: liveness_score(status),
             latency_ms: Some(84),
             confidence: 0.9,
-            context: "US (Chicago) — billing".into(),
-            evidence: vec![EvidenceRef {
-                ref_id: "probe:us.billing".into(),
-                status: "operational".into(),
-                latency_ms: Some(120),
-                detail: None,
-            }],
-            valid_until: chrono::Utc::now() + chrono::Duration::seconds(300),
-            asserted_at: chrono::Utc::now(),
-            epistemic_mode: EpistemicMode::Direct,
+            valid_until: now + chrono::Duration::seconds(300),
+            asserted_at: now,
         }
     }
 
-    #[tokio::test]
-    async fn self_registration_admits_a_signed_observation() {
-        const NODE: &str = "ciris-status-monitor";
-        let (engine, _seeds) = node(NODE).await;
-
-        // Before self-registration the attesting key is absent → emit rejected.
-        let env = sample_env("service:us.billing");
-        let before = emit_observation(&engine, NODE, &env).await;
-        assert!(
-            before.is_err(),
-            "without self-registration the attesting key is absent → emit must be rejected"
-        );
-
-        // Self-register, then the emit is admissible. attester == attested is
-        // the node attesting its OWN observation, which is what it witnessed.
-        register_self_key(&engine, NODE).await;
-        let hash = emit_observation(&engine, NODE, &env)
+    async fn held(p: &Party) -> Vec<Value> {
+        p.engine
+            .federation_directory()
+            .edition2_statements_about(&family_id("observation:reachability"), &p.pen.iss)
             .await
-            .expect("after self-registration, the observation must be admitted");
-        assert!(
-            !hash.is_empty(),
-            "emit_attestation_self returns the attestation_id"
-        );
+            .expect("read back")
+            .iter()
+            .map(|b| {
+                let r = decode_statement(b).expect("decodes");
+                assert_eq!(r.iss, r.sub, "an observation is about its own signer");
+                r.payload
+            })
+            .collect()
     }
 
-    /// The reason for the cut-over, as a test: `observation:` is unreserved, so
-    /// the substrate admits it from a key holding no substrate role. If a future
-    /// persist reserves the prefix, this fails here rather than in production.
-    #[tokio::test]
-    async fn the_observation_prefix_needs_no_substrate_role() {
-        const NODE: &str = "ciris-status-unprivileged";
-        let (engine, _seeds) = node(NODE).await;
-        register_self_key(&engine, NODE).await;
-
-        // `witness` identity_type, no infra:* capability roles — the same
-        // standing a monitor actually has.
-        emit_observation(&engine, NODE, &sample_env("provider:groq"))
-            .await
-            .expect("observation:* is open vocabulary — no reserved-prefix gate");
+    fn text(v: &Value, k: &str) -> Option<String> {
+        v.get_text(k).and_then(Value::as_text).map(str::to_owned)
     }
 
-    #[tokio::test]
-    async fn degraded_and_outage_map_to_zero_and_negative() {
-        let mut env = sample_env("service:us.billing");
-        env.score = liveness_score(crate::model::DEGRADED);
-        assert_eq!(env.to_envelope()["score"], 0.0);
-        env.score = liveness_score(crate::model::OUTAGE);
-        assert_eq!(env.to_envelope()["score"], -1.0);
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_observation_is_signed_stored_and_reads_back() {
+        let node = Party::node(0x42).await;
+        let mut derived = sample("provider:groq", crate::model::OUTAGE);
+        derived.endpoint = None;
+        derived.via = Some("service:us.proxy".into());
+        for env in [
+            sample("service:us.billing", crate::model::OPERATIONAL),
+            derived,
+        ] {
+            let id = emit_observation(&node.engine, &env).await.expect("emit");
+            assert_eq!(id.len(), 64, "a row id: {id}");
+        }
+
+        let rows = held(&node).await;
+        assert_eq!(rows.len(), 2);
+        let of = |o: &str| {
+            rows.iter()
+                .find(|r| text(r, "observed").as_deref() == Some(o))
+                .unwrap()
+        };
+        let billing = of("service:us.billing");
+        assert_eq!(text(billing, "dimension").as_deref(), Some(DIMENSION));
+        assert_eq!(text(billing, "cohort_scope").as_deref(), Some("federation"));
+        assert_eq!(text(billing, "witness_relation").as_deref(), Some("self"));
+        assert!(text(billing, "via").is_none(), "we made this request");
+        assert_eq!(billing.get_text("score"), Some(&Value::Uint(1_000_000)));
+        assert_eq!(billing.get_text("latency_ms"), Some(&Value::Uint(84)));
+        assert!(billing.get_text("valid_until").is_some());
+
+        let groq = of("provider:groq");
+        assert_eq!(text(groq, "via").as_deref(), Some("service:us.proxy"));
+        assert_eq!(groq.get_text("score"), Some(&Value::Nint(999_999)));
+    }
+
+    /// A node whose key record is not in its corpus has not attested anything,
+    /// and must hear so rather than log an emit that no reader can see.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unregistered_node_is_told_it_attested_nothing() {
+        let stranger = Party::new(0x43, "node").await;
+        let r = emit_observation(
+            &stranger.engine,
+            &sample("service:us.billing", crate::model::OPERATIONAL),
+        )
+        .await;
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    #[test]
+    fn every_status_maps_to_a_word_the_producer_takes() {
+        for s in [
+            crate::model::OPERATIONAL,
+            crate::model::DEGRADED,
+            crate::model::OUTAGE,
+        ] {
+            assert_eq!(sample("x", s).score_word(), s);
+        }
+        assert_eq!(sample("x", "unknown").score_word(), crate::model::DEGRADED);
     }
 }

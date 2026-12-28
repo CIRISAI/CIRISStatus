@@ -214,27 +214,15 @@ curl -X POST https://status.ciris.ai/v1/config \
   -d '{"key":"status.poll_secs","value":60}'
 ```
 
-### `consent:replication` peering — CONSENT-DRIVEN, runtime, no env
+### Replication peers
 
-Replication is driven by the **fabric**: the corpus's `consent:replication`
-objects ARE the desired peer set, and `ciris-server`'s reconcile loop converges
-the live runtime to them — fully no-restart on edge v5.1.0 (CIRISEdge#173
-resolved). Claim ownership of this node, then author a `consent:replication`
-grant naming Node A (desktop client or `POST /v1/federation/peering`). The grant
-lands in the corpus → the reconciler picks it up → A's `capacity:*` flows INTO
-B's own corpus, live. Unset ⇒ B runs solo (self-registers + emits its own
-observations; roster stays empty until a grant is authored).
-
-```sh
-curl -X POST https://status.ciris.ai/v1/federation/peering \
-  -d '{"peer_key_id":"ciris-server-steward","peer_key_record":{...}}'
-```
-
-The peer admission gate verifies proof-of-possession — neither side can fabricate
-the other's `SignedKeyRecord` (both nodes are on persist v9.0.3). This node logs
-its OWN `SignedKeyRecord` (JSON) at boot — hand that to the peer as its
-corresponding peer-config artifact; the contract is symmetric. The reachability
-mesh path to Node A (the Reticulum bootstrap peer) is itself node `config:*`.
+`POST /v1/federation/peering` is **gone** since ciris-server 0.6 (it answers
+501 `federation.peering_not_in_0_6`). The canonical servers are in the genesis
+the binary carries, so a node dials them without configuration;
+`net.bootstrap_peers` only adds to that list. A replication grant to a peer whose
+key this node already holds is authored with `POST /v1/federation/consent`
+(owner session). With no peer the node runs solo: it signs its own observations
+and the roster stays empty, which is correct, not an error.
 
 ---
 
@@ -252,34 +240,22 @@ cutover covers ONLY the public scoring/status surface (Phase 2 of the design §6
    StatusAdapter (zero-env)`, `StatusAdapter lifecycle running`, and the node's
    self-registration line.
 
-2. **Enable A↔B consented replication.** The corpus is **B's OWN local corpus**
-   (the node's `ciris_engine.db` under the data dir, never Node A's DB file). To
-   pull A's `capacity:*` INTO it, claim ownership and author a `consent:replication`
-   grant naming Node A (§2): `ciris-server` registers the peer's key, emits the
-   directed `consent:replication:v1` grant, and runs A↔B replication — live, no
-   restart. Hand the peer the `SignedKeyRecord` this node logs at boot so it
-   registers + replicates symmetrically. The roster is **empty until replication
-   delivers** — that is correct, not an error. Verify Flow A serves **real** rows
-   once replication has run:
+2. **Check both flows.** The corpus is **B's OWN local corpus** (the node's
+   `ciris_engine.db` under the data dir, never Node A's DB file); A's
+   `capacity:*` rows arrive in it by replication (§2). The roster is **empty
+   until scored rows arrive** and lists only agents whose consent stands: that is
+   correct, not an error.
    ```sh
    curl -fsS http://127.0.0.1:4243/api/v1/scoring | jq '.agents[0]'
-   # expect {key_id, capacity_composite, factors?, valid_until} — the lens shape.
+   # expect {key_id, capacity_composite, factors?, valid_until}, or null.
    ```
-   If `agents` is empty: replication hasn't delivered opted-in `capacity:*` rows
-   yet, no consent grant is authored, or this node's key isn't admitted at the peer.
-   (Empty is well-formed, not an error.)
    Verify Flow B emits: look for `Flow B: emitted signed observation:reachability:v1`
    with an `emitted=`/`skipped=` count. Emission is **change-driven**: a target
    whose verdict moved is signed on the next probe cycle, and one that has not
-   moved is re-signed only every `status.observation_secs` (900s default). A
+   moved is re-signed only every `status.observation_secs` (6 h default). A
    quiet fabric therefore logs `Flow B: nothing new to attest` at DEBUG and
    nothing at INFO — that is the healthy steady state, not a stall. A non-zero
    `failed=` names the target on its own warning line.
-
-   Retention runs every 10 minutes and logs `retention: pruned our own expired
-   observation rows` with `purged=`/`more=`. `more=true` means it took its
-   bounded bite and will continue next pass — expected while draining a
-   backlog.
 
 3. **Cut the `ciris.ai/ciris-scoring/` public page lens → status.** Repoint the
    front-end / nginx / Caddy route for the public scoring + status surface from
@@ -351,3 +327,40 @@ all (their health comes from the proxy's `/v1/status`). External providers probe
 via the `status.external.<p>.auth = true` config key. See `README.md` "Monitoring
 billable providers". Leave `status.external.brave.auth` unset (Brave bills health
 checks).
+
+---
+
+## 6. Upgrading a 0.3.x node (ciris-server 0.5) to 0.4.0 (ciris-server 0.7)
+
+The node starts **empty and unclaimed**. At the first start `<home>/data/` is moved
+to `<home>/archive/mesh-v1-<YYYYMMDD>/data`: corpus, `config:*`, owner claim and
+the uptime history (`status.db`). `<home>/identity/` stays, so the keys are the
+same; the key id is written in a new form (`urn:ietf:params:oauth:ckt:sha-256:…`),
+so anything that names this node by its old id must be updated.
+
+1. **Stop the node and back up the whole home.** The archive is deleted 30 days
+   after the new claim.
+2. **Start 0.4.0 once, before any `config` command.** Only a serving start
+   archives the old store; whichever other command opens it first makes persist
+   delete it. `ciris-status config` refuses in that state, `ciris-server config`
+   0.7.10 does not. Check that `<home>/archive/mesh-v1-*/data/ciris_engine.db`
+   exists.
+3. **Set the config again**: `ciris-status config set <key> <json>` with the same
+   `--home` and `--key-id`. This works while the node serves; `status.*` applies
+   within one poll, `net.*` is read only at boot and needs a restart. Until a
+   target is set the node probes only the baked defaults.
+4. **Claim it** with the NodeCode (`GET /v1/federation/node-code`) and the one-time
+   PIN in `<home>/claim_pin`: `ciris-server claim --owner-key-dir <dir> --node-code
+   … --claim-pin-file … --target-url …`, or the app. The claim itself
+   (`POST /v1/setup/root`) is reachable from any address, so block
+   `/v1/setup/*` at the public proxy until it is done. The setup reads answer
+   only a loopback caller; the claim CLI does not need them.
+5. **Verify**: `/health` answers, `/api/v1/status` names the regions, and the log
+   has `Flow B: emitted signed observation:reachability:v1 … failed=0`.
+
+New since 0.5: the node also listens on **UDP** 4242 and 4243 plus two ephemeral
+UDP ports. TCP is unchanged.
+
+**Rollback.** 0.3.76 does not start on the new store (`migration
+V300__edition2_baseline is missing`). Stop the node, move `data/` aside, put the
+archived `data` (or the backup) in its place, start 0.3.76.

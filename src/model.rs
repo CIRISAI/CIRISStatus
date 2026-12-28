@@ -289,7 +289,7 @@ pub struct EventsResponse {
 // ── /api/v1/scoring (public roster — Flow A projection) ──────────────────────
 /// One opted-in agent in the public scoring roster. The consent-gated
 /// projection of that agent's `capacity:*` `scores` rows (design §3).
-#[derive(Serialize, Clone)]
+#[derive(Debug, Serialize, Clone)]
 pub struct RosterEntry {
     pub key_id: String,
     /// `capacity:composite` (𝒞_CIRIS).
@@ -301,7 +301,7 @@ pub struct RosterEntry {
     pub valid_until: Option<String>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Debug, Serialize, Clone)]
 pub struct Roster {
     pub timestamp: String,
     /// `consent` / `public_sample` — which projection tier this is.

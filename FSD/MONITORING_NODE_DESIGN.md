@@ -87,12 +87,8 @@ health `scores`**.
      score:            +1.0 operational | 0.0 degraded | -1.0 outage,
      latency_ms:       <the measurement itself>,
      confidence:       <probe certainty; hearsay is worth less>,
-     context:          "<region / target detail>",
-     evidence_refs:    ["<the upstream's own verdict, kept not folded>"],
      valid_until:      "<now + observation cadence>", // freshness
-     epistemic_mode:   "direct" | "derivative",
-     witness_relation: "self",
-     stake:            "reputational"
+     witness_relation: "self"
    }
    ```
    Health becomes **first-class, signed, replicable federation data** — the

@@ -3,7 +3,7 @@
 #
 # Flow A reads `capacity:*` signed `scores` from THIS node's OWN corpus and
 # projects the public roster; Flow B probes off-fabric infra and emits signed
-# `health:liveness` into that same corpus. Serves the website surface
+# `observation:reachability` into that same corpus. Serves the website surface
 # (`/api/v1/scoring`, SSE/WS, status, history) ciris.ai consumes.
 #
 # ZERO ENV (ciris-server 0.5 zero-env model). The container boots with only two
@@ -11,7 +11,7 @@
 # are NO environment variables. Everything else — the listen address, the probe
 # targets, the poll cadence, the CORS allow-list, and `consent:replication`
 # peering — is signed `config:*` / consent CEG, authored by the OWNER at runtime
-# via the desktop client (or `POST /v1/config` + `POST /v1/federation/peering`)
+# via the desktop client (or `POST /v1/config` + `POST /v1/federation/consent`)
 # AFTER claiming ownership (NodeCode + the one-time claim PIN on fresh boot).
 #
 # Topology: this node owns its OWN corpus (the node's ciris_engine.db under the
