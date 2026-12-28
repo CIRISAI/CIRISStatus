@@ -80,6 +80,23 @@ pub struct ExternalProvider {
     pub authenticated: bool,  // send the key (billable!) — opt-in per provider
 }
 
+/// Default `status.observation_secs`: how long an UNCHANGED target goes without
+/// being signed again. A changed verdict is signed on the next probe cycle
+/// whatever this says.
+///
+/// Six hours, raised from 900 s with persist v62. Until then a retention pass
+/// deleted our expired rows, so a short heartbeat cost nothing lasting. Persist
+/// v62 removed that door (`purge_attestation_v31`) and gives no other: a row
+/// can be withdrawn, which adds a second row and frees nothing. Every heartbeat
+/// is now kept for good, here and at every peer that replicates it, so the
+/// default is sized as permanent growth. At 900 s, 25 unchanged targets would
+/// write about 876,000 rows a year; at six hours, 36,500.
+///
+/// What it costs: a row's `valid_until` is twice this, so if this node dies, a
+/// reader of the signed rows alone sees its last verdicts for up to 12 hours.
+/// The page and `/api/v1/status` are unaffected; they age on the probe cadence.
+pub const DEFAULT_OBSERVATION_SECS: u64 = 21_600;
+
 #[derive(Clone)]
 pub struct Config {
     /// SQLite path for the uptime-history table the poller writes (the status
@@ -101,34 +118,12 @@ pub struct Config {
     ///
     /// The page and the SSE stream keep the 60s snapshot: human-facing freshness
     /// is a local concern. See `FSD/MULTI_VANTAGE.md` §2 D5.
-    /// Raised 300 → 900 after the US-node measurement of 2026-08-22: at 300s
-    /// with unconditional re-signing, one week produced 30,781 rows, 95% of them
-    /// expired-on-arrival, in a corpus that reached 388MB on a box with no swap
-    /// left.
+    /// See [`DEFAULT_OBSERVATION_SECS`] for why the default is as long as it is.
     pub observation_seconds: u64,
-    /// How long our OWN expired observation rows are kept before
-    /// [`crate::retention`] deletes them. Expiry hides a row from readers; it
-    /// does not reclaim anything, and on a four-node mesh sharing one small box
-    /// that difference is the whole ballgame.
-    pub corpus_retention_hours: u64,
-    /// Rows the retention pass may delete per pass, and how often it runs.
-    ///
-    /// Sized against MEASURED I/O rather than a guess: the corpus scans this
-    /// node performs read ~15MB/s off a disk already carrying 55MB/s between
-    /// the two nodes, so a backlog left to drain at 400 rows every ten minutes
-    /// takes days — during which every scan keeps paying for the rows the pass
-    /// has not reached yet. Draining is the thing that makes the scans cheap,
-    /// so it should not be the slowest part of the loop.
-    pub corpus_retention_budget: usize,
-    pub corpus_retention_secs: u64,
     /// How often Flow A rebuilds the public roster from the corpus.
     ///
-    /// DECOUPLED from `poll_seconds` because it is a full scan: filtering by
-    /// dimension prefix walks every attestation row, signatures included. On a
-    /// monitor node with no agents that scan returns nothing, every cycle, at a
-    /// cost proportional to how much OTHER data the corpus holds. Paying ~26s
-    /// of disk to re-derive an empty roster once a minute is what turned a 60s
-    /// lap into minutes.
+    /// Decoupled from `poll_seconds`: a pass reads every held capacity row and
+    /// the consent of every agent it names.
     pub roster_seconds: u64,
     /// How often to call `malloc_trim(0)`, or `0` to leave the allocator alone.
     ///
@@ -324,23 +319,8 @@ impl Config {
             .i64("status.observation_secs")
             .filter(|v| *v > 0)
             .map(|v| v as u64)
-            .unwrap_or(900)
+            .unwrap_or(DEFAULT_OBSERVATION_SECS)
             .max(poll_seconds);
-
-        let corpus_retention_hours = cfg
-            .i64("status.corpus_retention_hours")
-            .filter(|v| *v > 0)
-            .unwrap_or(24) as u64;
-
-        let corpus_retention_budget =
-            cfg.i64("status.corpus_retention_budget")
-                .filter(|v| *v > 0)
-                .unwrap_or(crate::retention::PRUNE_BUDGET_PER_PASS as i64) as usize;
-
-        let corpus_retention_secs = cfg
-            .i64("status.corpus_retention_secs")
-            .filter(|v| *v > 0)
-            .unwrap_or(120) as u64;
 
         let malloc_trim_seconds = cfg
             .i64("status.malloc_trim_secs")
@@ -414,9 +394,6 @@ impl Config {
             db_path,
             poll_seconds,
             observation_seconds,
-            corpus_retention_hours,
-            corpus_retention_budget,
-            corpus_retention_secs,
             roster_seconds,
             malloc_trim_seconds,
             version: env!("CARGO_PKG_VERSION"),
@@ -459,10 +436,7 @@ impl Config {
         Config {
             db_path,
             poll_seconds: 60,
-            observation_seconds: 900,
-            corpus_retention_hours: 24,
-            corpus_retention_budget: crate::retention::PRUNE_BUDGET_PER_PASS,
-            corpus_retention_secs: 120,
+            observation_seconds: DEFAULT_OBSERVATION_SECS,
             roster_seconds: 300,
             malloc_trim_seconds: 0,
             version: env!("CARGO_PKG_VERSION"),
@@ -581,121 +555,8 @@ mod tests {
 #[cfg(test)]
 mod config_ceg {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-    use ciris_server::ciris_persist::federation::admission::subject_binding;
-    use ciris_server::ciris_persist::federation::types::{algorithm, KeyRecord, SignedKeyRecord};
-    use ciris_server::ciris_persist::federation::Error as FederationError;
-    use ciris_server::ciris_persist::prelude::{Engine, LocalSigner, LocalSignerConfig};
-    use ciris_server::ciris_persist::verify::canonical::ceg_produce_canonicalize;
+    use crate::testkit::Party;
     use ciris_server::graph_config::{set_config, ConfigScope, ConfigValue};
-    use sha2::{Digest, Sha256};
-
-    struct SeedDir {
-        dir: std::path::PathBuf,
-    }
-    impl SeedDir {
-        fn new() -> Self {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static CTR: AtomicU64 = AtomicU64::new(0);
-            let n = CTR.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("ciris-status-cfg-seed-{}-{n}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            SeedDir { dir }
-        }
-        fn seed(&self, name: &str, b: [u8; 32]) -> std::path::PathBuf {
-            let p = self.dir.join(name);
-            std::fs::write(&p, b).unwrap();
-            p
-        }
-    }
-    impl Drop for SeedDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    async fn node(key_id: &str) -> (Arc<Engine>, SeedDir) {
-        let seeds = SeedDir::new();
-        let ed = seeds.seed("ed.seed", [0x11; 32]);
-        let pqc = seeds.seed("pqc.seed", [0x22; 32]);
-        let signer = Arc::new(
-            LocalSigner::from_config(&LocalSignerConfig {
-                key_id: key_id.into(),
-                key_path: ed,
-                pqc_key_id: Some(format!("{key_id}-pqc")),
-                pqc_key_path: Some(pqc),
-            })
-            .expect("LocalSigner::from_config"),
-        );
-        let engine = Arc::new(
-            Engine::with_signer(signer, "sqlite::memory:")
-                .await
-                .expect("Engine::with_signer"),
-        );
-        (engine, seeds)
-    }
-
-    async fn register_self_key(engine: &Engine, key_id: &str) {
-        // The envelope must BIND the subject it registers — key_id,
-        // identity_type and both pubkeys (CIRISPersist#659). A bare
-        // `{"key_id": …}` stands for any record it is pasted onto, so persist
-        // v31 refuses it outright rather than tolerating the legacy shape.
-        //
-        // Built from persist's own `subject_binding` rather than hand-rolled a
-        // second time: this fixture existed because the binding was hand-rolled
-        // once, and a fifth member would silently pass an envelope we wrote by
-        // hand while failing the one the substrate expects.
-        let sig = engine
-            .sign_hybrid(b"probe")
-            .await
-            .expect("sign to obtain the pubkeys");
-        let ed = B64.encode(&sig.classical.public_key);
-        let pqc = B64.encode(&sig.pqc.public_key);
-        let envelope = serde_json::Value::Object(subject_binding(
-            key_id,
-            "node",
-            &ed,
-            Some(pqc.as_str()),
-            None,
-        ));
-        let canonical = ceg_produce_canonicalize(&envelope).unwrap();
-        let och = hex::encode(Sha256::digest(&canonical));
-        let sig = engine.sign_hybrid(&canonical).await.unwrap();
-        let now = chrono::Utc::now();
-        let rec = KeyRecord {
-            // renamed from `roles` — empty is correct for a test subject/attester
-            // key: capability_roles is the co-scrub plane's serve-node grant
-            // ([infra:serve, infra:attest, …]), which a scoring fixture does not hold.
-            capability_roles: Vec::new(),
-            key_id: key_id.into(),
-            pubkey_ed25519_base64: B64.encode(&sig.classical.public_key),
-            pubkey_ml_dsa_65_base64: Some(B64.encode(&sig.pqc.public_key)),
-            algorithm: algorithm::HYBRID.into(),
-            identity_type: "node".into(),
-            identity_ref: key_id.into(),
-            valid_from: now,
-            valid_until: None,
-            registration_envelope: envelope,
-            original_content_hash: och,
-            scrub_signature_classical: B64.encode(&sig.classical.signature),
-            scrub_signature_pqc: Some(B64.encode(&sig.pqc.signature)),
-            scrub_key_id: key_id.into(),
-            scrub_timestamp: now,
-            pqc_completed_at: Some(now),
-            persist_row_hash: String::new(),
-            attestation_evidence: None,
-            consent_role: None,
-            additional_scrubs: Vec::new(),
-        };
-        match engine
-            .register_federation_key(SignedKeyRecord { record: rec })
-            .await
-        {
-            Ok(()) | Err(FederationError::Conflict(_)) => {}
-            Err(e) => panic!("self-register node key: {e}"),
-        }
-    }
 
     /// `status.auth.<id>.url = ""` DISABLES that probe. The batched resolve
     /// nearly lost this: the old code read the raw value and tested `is_empty`
@@ -704,14 +565,8 @@ mod config_ceg {
     /// the operator asked for, and silent.
     #[tokio::test]
     async fn an_empty_auth_url_disables_that_probe() {
-        const ALIAS: &str = "ciris-status";
-        let (engine, _seeds) = node(ALIAS).await;
-        let node_kid = engine
-            .local_derived_key_id()
-            .await
-            .expect("derive node key_id");
-        let node = node_kid.as_str();
-        register_self_key(&engine, node).await;
+        let p = Party::node(0x11).await;
+        let (engine, node) = (p.engine.clone(), p.pen.iss.as_str());
 
         let baked = Config::defaults(String::new());
         assert!(
@@ -741,17 +596,8 @@ mod config_ceg {
 
     #[tokio::test]
     async fn resolve_reads_seeded_config_objects() {
-        const ALIAS: &str = "ciris-status";
-        let (engine, _seeds) = node(ALIAS).await;
-        // #247: set_config attests (via emit_attestation_self) under the node's
-        // DERIVED key_id AND scopes the config object by it — register, author, and
-        // resolve all key off that derived id (== prod cfg.key_id), not the bare alias.
-        let node_kid = engine
-            .local_derived_key_id()
-            .await
-            .expect("derive node key_id");
-        let node = node_kid.as_str();
-        register_self_key(&engine, node).await;
+        let p = Party::node(0x11).await;
+        let (engine, node) = (p.engine.clone(), p.pen.iss.as_str());
 
         // Seed an owner-authored config:* set.
         set_config(
@@ -818,9 +664,7 @@ mod config_ceg {
 
     #[tokio::test]
     async fn resolve_falls_back_to_defaults_on_empty_corpus() {
-        const NODE: &str = "ciris-status";
-        let (engine, _seeds) = node(NODE).await;
-        register_self_key(&engine, NODE).await;
+        let engine = Party::node(0x11).await.engine;
 
         // No config:* authored → baked defaults (the fresh-node path).
         let cfg = Config::resolve(&engine, "/data/status.db".into()).await;

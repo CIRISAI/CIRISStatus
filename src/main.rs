@@ -28,8 +28,9 @@ mod diag;
 mod history;
 mod model;
 mod probe;
-mod retention;
 mod roster;
+#[cfg(test)]
+mod testkit;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -62,7 +63,12 @@ fn main() -> anyhow::Result<()> {
     // sized it (-847MB committed, live memory identical).
     let arena_cap = diag::cap_malloc_arenas();
     let runtime = ciris_server::node_runtime::build("ciris-status")?;
-    runtime.block_on(async_main(arena_cap))
+    let result = runtime.block_on(async_main(arena_cap));
+    // Bounded, as ciris-server's own `main` does it: the implicit `Drop` waits
+    // without limit for a blocking-pool thread parked in a transport read, so a
+    // `docker stop` could hang after the serve had already returned.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    result
 }
 
 async fn async_main(arena_cap: diag::ArenaCap) -> anyhow::Result<()> {
@@ -204,6 +210,7 @@ async fn run_config_set_cli(mut args: impl Iterator<Item = String>) -> anyhow::R
     let value = parse_config_value(&value_raw);
     let home = home.unwrap_or_else(|| DEFAULT_HOME.to_string());
     let cfg = ciris_server::ServerConfig::from_home(PathBuf::from(home), key_id)?;
+    refuse_on_unarchived_store(&cfg).await?;
     let entry = ciris_server::run_config_set(cfg, &key, value, &reason).await?;
     println!(
         "✅ config set {} (version {}, authored by {})",
@@ -240,9 +247,31 @@ async fn run_config_get_cli(mut args: impl Iterator<Item = String>) -> anyhow::R
     let key = key.context("config get requires <key> (e.g. net.bootstrap_peers)")?;
     let home = home.unwrap_or_else(|| DEFAULT_HOME.to_string());
     let cfg = ciris_server::ServerConfig::from_home(PathBuf::from(home), key_id)?;
+    refuse_on_unarchived_store(&cfg).await?;
     match ciris_server::run_config_get(cfg, &key).await? {
         Some(entry) => println!("{}", serde_json::to_string_pretty(&entry.value)?),
         None => eprintln!("(no config for key {key:?})"),
+    }
+    Ok(())
+}
+
+/// Stop a `config` command from being the first thing to open a 0.5 store.
+///
+/// Persist DELETES an edition-1 store when it opens one. The serving start moves
+/// `data/` to `archive/` before that can happen; the config path in ciris-server
+/// 0.7.10 does not, so `config get` on a freshly upgraded home would wipe the
+/// corpus for good. We refuse rather than archive here: the old server may still
+/// be running on that store.
+async fn refuse_on_unarchived_store(cfg: &ciris_server::ServerConfig) -> anyhow::Result<()> {
+    use ciris_server::prior_mesh::{store_is_edition_one, STORE_FILE};
+    let db = cfg.data_dir.join(STORE_FILE);
+    if store_is_edition_one(&db).await? == Some(true) {
+        return Err(anyhow::anyhow!(
+            "{} was written by ciris-server 0.5 and is not archived yet. Start the node once \
+             (`ciris-status --home …`) so it moves the old data to `archive/`, then run this \
+             again. Nothing was changed.",
+            db.display()
+        ));
     }
     Ok(())
 }

@@ -53,29 +53,23 @@ self-key registration, `consent:replication` peering, and A↔B replication are 
 `ciris-server`'s `serve_with_adapter`. The adapter only contributes the two flows
 of `FSD/MONITORING_NODE_DESIGN.md`:
 
-- **Flow B** — probe results become signed CEG `scores` attestations on
-  dimension `observation:reachability:v1`, **emitted on change plus a
-  heartbeat** rather than every cycle, and reaped once expired
-  (`status.corpus_retention_hours`). Re-signing an unchanged verdict is not new
-  evidence; doing it every cycle put 30,781 rows into a 388MB corpus in a week.
-  (`witness_relation: self`,
-  operational/degraded/outage → `+1/0/-1`), **one row per observed target**,
-  each naming what was observed and — when the knowledge is second-hand — who
-  told us. A monitor can honestly sign *"I got 200 in 84ms from billing"*; it
-  cannot sign *"billing is alive"*, which is why this is not `health:liveness`
-  (see `FSD/MULTI_VANTAGE.md` §2 D5). Emitted on `status.observation_secs`
-  (300s), not the probe cadence — authoring is metered.
-  Hybrid-signed (Ed25519 + ML-DSA-65) via persist v9.0.3 / verify v6.2.0 over
-  `ceg_produce_canonicalize` and written with
-  `FederationDirectory::put_attestation` into **this node's own corpus**
-  (federation-tier rows are PQC-mandatory at the v9.0.0 ingest gate,
-  CC 5.3.2.4.3.1). The node's signing key is already self-registered by
-  `serve_with_adapter` at boot, so the row passes the attesting-key gate.
-- **Flow A** — reads `capacity:*` `scores` from **this node's own corpus**
-  (public-tier `CallerScope::Unauthenticated`, i.e. the consent / `public_sample`
-  projection) and projects the roster `/api/v1/scoring` serves. Node A's
-  `capacity:*` arrives in this corpus by **consented A↔B replication** (which
-  `ciris-server` owns), never by reading A's database directly.
+- **Flow B** — probe results become signed `scores` rows on dimension
+  `observation:reachability:v1`, **one row per observed target**, naming what was
+  observed and, when the knowledge is second-hand, who told us (`via`).
+  operational/degraded/outage is `+1/0/-1`. A monitor can honestly sign *"I got
+  200 in 84ms from billing"*; it cannot sign *"billing is alive"*, which is why
+  this is not `health:liveness` (see `FSD/MULTI_VANTAGE.md` §2 D5).
+  Emitted **on change plus a heartbeat** (`status.observation_secs`, 6 h), never
+  every cycle: since persist v62 a row we signed cannot be deleted, so every one
+  is permanent, here and at each peer. Drafted by persist's
+  `reachability_observation`, hybrid-signed (Ed25519 + ML-DSA-65) and put into
+  **this node's own corpus**.
+- **Flow A** — reads `capacity:*` rows from **this node's own corpus** and
+  projects the roster `/api/v1/scoring` serves. A score is published only if it
+  is placed in public, not retracted by its signer, not expired, and the agent's
+  consent to capacity analysis stands at that moment. The rows arrive by
+  replication (which `ciris-server` owns), never by reading another node's
+  database.
 
 Cost discipline is unchanged: Flow B reuses the same aggregated probe and never
 authed-probes paid providers in the loop.
@@ -113,11 +107,8 @@ baked CORS allow-list, and 60s cadence.
 | key | type | default | meaning |
 |---|---|---|---|
 | `status.poll_secs` | i64 | `60` | probe + roster-refresh + history poll cadence |
-| `status.observation_secs` | i64 | `900` | signed-observation **heartbeat** — the longest a target goes unattested while nothing about it changes. A CHANGED verdict is signed at probe speed regardless; `expires_at` is 2× this so one late cycle degrades freshness instead of blanking the subject. Floored at `status.poll_secs` |
-| `status.corpus_retention_hours` | i64 | `24` | how long our OWN expired observation rows are kept before they are deleted from the corpus. Expiry hides a row from readers; it does not reclaim anything |
-| `status.corpus_retention_budget` | i64 | `2000` | rows the retention pass deletes per pass |
-| `status.corpus_retention_secs` | i64 | `120` | how often that pass runs. Budget × cadence sets how fast a backlog drains, and every row still in the corpus is paid for again by every scan until it goes |
-| `status.roster_secs` | i64 | `300` | Flow A roster rebuild cadence. It is a FULL corpus scan (dimension-prefix filtering walks every row, signatures included), so on a node with no agents it costs disk to re-derive nothing. Floored at `status.poll_secs` |
+| `status.observation_secs` | i64 | `21600` | signed-observation **heartbeat** — the longest a target goes unattested while nothing about it changes. A CHANGED verdict is signed at probe speed regardless; `valid_until` is 2× this so one late cycle degrades freshness instead of blanking the subject. Lowering it grows the corpus for good. Floored at `status.poll_secs` |
+| `status.roster_secs` | i64 | `300` | Flow A roster rebuild cadence. Reads every held capacity row and the consent of each agent named. Floored at `status.poll_secs` |
 | `status.malloc_trim_secs` | i64 | `0` (off) | how often to call `malloc_trim(0)`. Off by default: trim reaches the fragmented free lists the arena cap does not (`keepcost` does NOT bound it — since glibc 2.8 trim `MADV_DONTNEED`s free pages inside every arena), but the pages fault back in on reuse, which is a real cost for a churn workload. Enabling it logs `fordblks`/`RssAnon` either side so it is an A/B, not a leap |
 | `status.cors_origins` | list | baked `ciris.ai` set | CORS allow-list |
 | `status.ghcr_url` | str | `https://ghcr.io/v2/` | container registry (401 = up) |

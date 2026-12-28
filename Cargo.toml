@@ -1,6 +1,6 @@
 [package]
 name = "ciris-status"
-version = "0.3.76"
+version = "0.4.0"
 edition = "2021"
 description = "The ciris.ai public health/status surface — now a ciris-server fabric node + a StatusAdapter (mirrors CIRISAgent's adapter model). Serves /health, /v1/status, /api/v1/status, /api/v1/status/history + the public scoring roster (Flow A, own corpus) + live SSE/WS, by live outbound probes + a SQLite uptime history. The federation node (engine, edge, consent:replication, read API, ownership, safety, NAT-traversal) is ciris-server's serve; the status page is the adapter."
 license = "AGPL-3.0-or-later"
@@ -312,7 +312,31 @@ libc = "0.2"
 # edge v23.1.1 (CIRISEdge#586/#581): `chat::Body` gains `Pointer` — group content
 # moves to the room's encrypted blob store and the row carries a pointer. No chat
 # surface here. `BlobChunkVerifier` has no call sites in this crate.
-ciris-server = { git = "https://github.com/CIRISAI/CIRISServer", tag = "v0.5.206" }
+#
+# 0.7.10 — A NEW MESH, AND THIS NODE STARTS EMPTY ON IT (2026-12-28). From
+# 0.5.206 across the 0.6 line: persist v44.1.1 -> v63.6.2 / edge v23.1.1 ->
+# v47.10.1 / verify v15.1.0 -> v27.0.0. Hence our 0.4.0: a patch number would
+# have hidden it. DEPLOY.md §6 is the runbook.
+#
+# WHAT HAPPENS TO A 0.5 HOME. At the first start the server moves the whole of
+# `data/` (corpus, config:*, owner claim, AND our status.db) to
+# `<home>/archive/mesh-v1-<date>/` and begins a fresh store. `identity/` stays,
+# so the key is the same; its id is written in a new form
+# (`urn:ietf:params:oauth:ckt:sha-256:…`).
+#
+# THREE THINGS HERE WOULD HAVE COMPILED AND DONE NOTHING, or worse:
+#   * `emit_attestation_self` still exists and always answers `Unsupported`.
+#     Flow B now uses the producer persist added for us (CIRISPersist#1340).
+#   * rows no longer reach the typed attestation table, so `list_attestations`
+#     answers "none" for ever.
+#   * `capacity_rows_all`, the successor of `list_scores("")`, applies neither
+#     the public-placement filter nor consent nor retraction. The roster is
+#     public, so `roster::read` asks for all three itself.
+#
+# NOTHING DELETES A ROW WE SIGNED ANY MORE (`purge_attestation_v31` is gone, a
+# withdrawal adds a row). The retention pass is therefore removed, and the
+# heartbeat went from 15 minutes to 6 hours: `config::DEFAULT_OBSERVATION_SECS`.
+ciris-server = { git = "https://github.com/CIRISAI/CIRISServer", tag = "v0.7.10" }
 
 # NO ciris-persist PIN. persist arrives through ciris-server's `pub use
 # ciris_persist` re-export, so this crate cannot resolve a different persist
@@ -338,9 +362,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 tokio-stream = { version = "0.1", features = ["sync"] }
 # rustls (not openssl) so the binary is self-contained and cross-builds cleanly.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-# Pinned to 0.31 (libsqlite3-sys 0.28) to match ciris-persist v9.10.0 (both declare `links = "sqlite3"`,
-# so cargo requires a single libsqlite3-sys across the graph).
-rusqlite = { version = "0.31", features = ["bundled"] }
+# Must be the rusqlite ciris-server and persist use: `libsqlite3-sys` declares
+# `links = "sqlite3"`, so cargo allows only one in the graph.
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
