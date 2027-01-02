@@ -1,6 +1,6 @@
 [package]
 name = "ciris-status"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "The ciris.ai public health/status surface — now a ciris-server fabric node + a StatusAdapter (mirrors CIRISAgent's adapter model). Serves /health, /v1/status, /api/v1/status, /api/v1/status/history + the public scoring roster (Flow A, own corpus) + live SSE/WS, by live outbound probes + a SQLite uptime history. The federation node (engine, edge, consent:replication, read API, ownership, safety, NAT-traversal) is ciris-server's serve; the status page is the adapter."
 license = "AGPL-3.0-or-later"
@@ -336,7 +336,7 @@ libc = "0.2"
 # NOTHING DELETES A ROW WE SIGNED ANY MORE (`purge_attestation_v31` is gone, a
 # withdrawal adds a row). The retention pass is therefore removed, and the
 # heartbeat went from 15 minutes to 6 hours: `config::DEFAULT_OBSERVATION_SECS`.
-ciris-server = { git = "https://github.com/CIRISAI/CIRISServer", tag = "v0.7.10" }
+ciris-server = { git = "https://github.com/CIRISAI/CIRISServer", tag = "v0.7.13" }
 
 # NO ciris-persist PIN. persist arrives through ciris-server's `pub use
 # ciris_persist` re-export, so this crate cannot resolve a different persist
